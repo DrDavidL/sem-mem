@@ -44,6 +44,33 @@ OLLAMA_EMBEDDING_DIMENSIONS = {
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 
 
+def list_ollama_models(base_url: Optional[str] = None, timeout: float = 3.0) -> List[str]:
+    """
+    Query the Ollama server for installed models.
+
+    Args:
+        base_url: Ollama server URL. Defaults to OLLAMA_BASE_URL env var or localhost:11434.
+        timeout: Request timeout in seconds (short to avoid blocking UI).
+
+    Returns:
+        Sorted list of model names, or empty list if Ollama is unreachable.
+    """
+    if not HAS_REQUESTS:
+        return []
+
+    import os
+    url = base_url or os.getenv("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
+
+    try:
+        resp = requests.get(f"{url}/api/tags", timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        models = [m["name"] for m in data.get("models", [])]
+        return sorted(models)
+    except Exception:
+        return []
+
+
 class OllamaChatProvider(BaseChatProvider):
     """
     Ollama chat provider for local LLM inference.

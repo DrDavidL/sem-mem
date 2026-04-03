@@ -35,6 +35,8 @@ from sem_mem.config import (
     ON_DELETE_THREAD_BEHAVIOR,
     get_model_provider,
     get_models_by_provider,
+    get_ollama_models,
+    register_ollama_model,
 )
 from sem_mem.thread_utils import (
     generate_thread_title,
@@ -520,6 +522,23 @@ with st.sidebar:
     # Model Selection (provider-aware)
     st.header("🤖 Model")
 
+    # Show embedding provider info
+    _emb_provider = agent._embedding_provider_name
+    _emb_model = agent.embedding_model
+    st.caption(f"Embeddings: **{_emb_provider}** / {_emb_model}")
+    if _emb_provider == "openai" and get_ollama_models():
+        st.info(
+            "Tip: You have Ollama running locally. To avoid OpenAI embedding costs, "
+            "set `SEMMEM_EMBEDDING_PROVIDER=ollama` in `.env` and run:\n"
+            "```\npython scripts/migrate_embeddings.py --provider ollama\n```",
+            icon="💡",
+        )
+
+    # Discover locally installed Ollama models and register them
+    _ollama_models = get_ollama_models()
+    for _m in _ollama_models:
+        register_ollama_model(_m)
+
     # Get unique providers from CHAT_MODELS
     providers = list(set(cfg.get("provider", "openai") for cfg in CHAT_MODELS.values()))
     providers.sort()
@@ -549,6 +568,13 @@ with st.sidebar:
     if not model_options:
         model_options = list(CHAT_MODELS.keys())
 
+    # Show discovery status for Ollama
+    if selected_provider == "ollama":
+        if _ollama_models:
+            st.caption(f"Discovered {len(_ollama_models)} installed model(s)")
+        else:
+            st.caption("Ollama not reachable — showing preconfigured models only")
+
     # Ensure current model is in options
     if st.session_state.chat_model not in model_options:
         st.session_state.chat_model = model_options[0] if model_options else "gpt-5.1"
@@ -558,7 +584,7 @@ with st.sidebar:
         "Chat Model",
         model_options,
         index=model_options.index(st.session_state.chat_model) if st.session_state.chat_model in model_options else 0,
-        help="gpt-5.1 is a reasoning model; gpt-oss:20b is a local 20B param model"
+        help="Select a model. Ollama models are auto-discovered from your local server."
     )
     if selected_model != st.session_state.chat_model:
         st.session_state.chat_model = selected_model
@@ -801,8 +827,11 @@ with tab1:
         # 2. Remember Command - Add to semantic memory (L2)
         elif prompt.lower().startswith("remember:"):
             fact = prompt.split(":", 1)[1].strip()
-            bucket_msg = agent.remember(fact)
-            response = f"✅ **Stored.** \n*({bucket_msg})*"
+            try:
+                bucket_msg = agent.remember(fact)
+                response = f"✅ **Stored.** \n*({bucket_msg})*"
+            except Exception as e:
+                response = f"❌ **Failed to store memory:** {str(e)[:200]}"
             messages.append({"role": "assistant", "content": response})
             with st.chat_message("assistant"):
                 st.markdown(response)
@@ -812,11 +841,28 @@ with tab1:
             prev_id = thread_data["response_id"]
             # Use thread-specific instructions if set, otherwise use global
             thread_instructions = thread_data.get("instructions")
-            response_text, new_response_id, retrieved_mems, logs = agent.chat_with_memory(
-                prompt,
-                previous_response_id=prev_id,
-                instructions=thread_instructions,
-            )
+            try:
+                response_text, new_response_id, retrieved_mems, logs = agent.chat_with_memory(
+                    prompt,
+                    previous_response_id=prev_id,
+                    instructions=thread_instructions,
+                )
+            except Exception as e:
+                error_msg = str(e)
+                if "429" in error_msg or "quota" in error_msg.lower() or "rate" in error_msg.lower():
+                    emb_provider = agent._embedding_provider_name
+                    chat_provider = agent._chat_provider_name
+                    st.error(
+                        f"**Embedding API error** ({emb_provider}): {error_msg[:200]}\n\n"
+                        f"Your embedding provider is **{emb_provider}** but your chat provider is **{chat_provider}**. "
+                        f"If your {emb_provider} quota is exhausted, you can:\n"
+                        f"- Switch to local embeddings: set `SEMMEM_EMBEDDING_PROVIDER=ollama` in `.env` "
+                        f"and run `python scripts/migrate_embeddings.py --provider ollama`\n"
+                        f"- Or fix your {emb_provider} billing at the provider dashboard"
+                    )
+                else:
+                    st.error(f"Error: {error_msg[:300]}")
+                st.stop()
             thread_data["response_id"] = new_response_id
 
             # Formatting Response

@@ -414,6 +414,36 @@ def get_models_by_provider(provider: str) -> list:
     ]
 
 
+def get_ollama_models() -> list:
+    """
+    Discover locally installed Ollama models by querying the Ollama API.
+
+    Returns:
+        Sorted list of installed model names, or empty list if Ollama is unreachable.
+    """
+    try:
+        from .providers.ollama import list_ollama_models
+        return list_ollama_models()
+    except Exception:
+        return []
+
+
+def register_ollama_model(model_name: str) -> None:
+    """
+    Add a dynamically discovered Ollama model to CHAT_MODELS if not already present.
+
+    Args:
+        model_name: Ollama model name (e.g., "llama3.2:latest", "mistral:7b")
+    """
+    if model_name not in CHAT_MODELS:
+        CHAT_MODELS[model_name] = {
+            "provider": "ollama",
+            "is_reasoning": False,
+            "supports_temperature": True,
+            "default_reasoning_effort": None,
+        }
+
+
 def validate_api_key(api_key: Optional[str]) -> bool:
     """
     Basic validation of API key format.

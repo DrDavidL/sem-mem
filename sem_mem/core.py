@@ -748,10 +748,17 @@ class SemanticMemory:
             self._query_expansion_cache.move_to_end(query)
             return self._query_expansion_cache[query]
 
+        # Use cheap model for OpenAI; for other providers use their current model
+        expansion_model = (
+            QUERY_EXPANSION_MODEL
+            if self._chat_provider_name == "openai"
+            else self.internal_operations_model
+        )
+
         try:
             response = self._chat_provider.chat(
                 messages=[{"role": "user", "content": query}],
-                model=QUERY_EXPANSION_MODEL,
+                model=expansion_model,
                 instructions=(
                     "Generate 2-3 alternative phrasings of the user's question "
                     "that would match stored facts. Focus on:\n"
@@ -961,11 +968,21 @@ class SemanticMemory:
 
         l1_hits = []
         if all_cache_items:
-            # Vectorized similarity: matrix multiply instead of per-item dot products
+            # Vectorized cosine similarity via normalized dot product
             cache_matrix = np.array([item['vector'] for item in all_cache_items])
             query_matrix = np.array(query_vecs)
-            # scores shape: (num_queries, num_cache_items)
-            scores = query_matrix @ cache_matrix.T
+
+            # L2-normalize both matrices for cosine similarity
+            cache_norms = np.linalg.norm(cache_matrix, axis=1, keepdims=True)
+            query_norms = np.linalg.norm(query_matrix, axis=1, keepdims=True)
+            # Avoid division by zero
+            cache_norms = np.maximum(cache_norms, 1e-10)
+            query_norms = np.maximum(query_norms, 1e-10)
+            cache_normed = cache_matrix / cache_norms
+            query_normed = query_matrix / query_norms
+
+            # scores shape: (num_queries, num_cache_items), values in [-1, 1]
+            scores = query_normed @ cache_normed.T
             # Best score per cache item across all query variants
             best_scores = scores.max(axis=0)
 
@@ -1436,6 +1453,9 @@ class SemanticMemory:
         # Build provider-specific kwargs
         kwargs: Dict = {}
 
+        # Determine if provider supports tool calling (agentic mode)
+        _supports_tools = self._chat_provider.supports_responses_api
+
         # Web search: use best available backend (Exa > Tavily > Google PSE > OpenAI)
         web_search_context = ""
         if use_web_search:
@@ -1453,15 +1473,40 @@ class SemanticMemory:
                         }
                         backend_name = backend_names.get(search_response.backend, search_response.backend)
                         logs.append(f"🔍 {backend_name}: {len(search_response.results)} results")
+
+                        # For providers without tool calling, always fetch full page content
+                        # so the model gets substantive context, not just snippets.
+                        # This runs regardless of the web_fetch toggle since it's essential
+                        # for grounded answers when the model can't fetch pages itself.
+                        if not _supports_tools and search_response.results:
+                            result_urls = [
+                                r.link for r in search_response.results[:3]
+                                if r.link
+                            ]
+                            if result_urls:
+                                fetch_results = self.fetch_urls(result_urls)
+                                fetched_parts = []
+                                for url, (content, success) in zip(result_urls, fetch_results):
+                                    if success:
+                                        fetched_parts.append(content)
+                                        logs.append(f"📥 Fetched: {url}")
+                                if fetched_parts:
+                                    web_search_context += (
+                                        "\n\n--- Full page content ---\n\n"
+                                        + "\n\n---\n\n".join(fetched_parts)
+                                    )
                 except Exception as e:
                     logs.append(f"⚠️ {backend} error: {e}")
-                    # Fall back to OpenAI web search
-                    kwargs["tools"] = [{"type": "web_search_preview"}]
-                    logs.append("🌐 Fallback to OpenAI web search")
-            else:
-                # Use OpenAI's web_search_preview tool
+                    if _supports_tools:
+                        # Fall back to OpenAI web search tool
+                        kwargs["tools"] = [{"type": "web_search_preview"}]
+                        logs.append("🌐 Fallback to OpenAI web search")
+            elif _supports_tools:
+                # Use OpenAI's web_search_preview tool (only works with OpenAI)
                 kwargs["tools"] = [{"type": "web_search_preview"}]
                 logs.append("🌐 OpenAI web search enabled")
+            else:
+                logs.append("⚠️ No web search backend available (set EXA_API_KEY or TAVILY_API_KEY)")
 
         # Web fetch: extract content from URLs in the query (passive mode)
         # Also add web_fetch as a callable tool if enabled (active/agentic mode)
@@ -1485,8 +1530,8 @@ class SemanticMemory:
                     logs.append("🎭 Parallel fetch via Playwright")
 
             # Active: add web_fetch as a callable tool for the LLM
-            # Only for providers that support tools (OpenAI)
-            if self._chat_provider.supports_responses_api:
+            # Only for providers that support tool calling (OpenAI)
+            if _supports_tools:
                 if "tools" not in kwargs:
                     kwargs["tools"] = []
                 kwargs["tools"].append(get_web_fetch_tool_definition())
@@ -1494,7 +1539,7 @@ class SemanticMemory:
 
         # File access: add file_read as a callable tool when file access is enabled
         # This allows the LLM to proactively read whitelisted files
-        if self.include_file_access and self._chat_provider.supports_responses_api:
+        if self.include_file_access and _supports_tools:
             allowed_files = load_whitelist()
             if allowed_files:
                 if "tools" not in kwargs:
@@ -1505,7 +1550,7 @@ class SemanticMemory:
                 self._allowed_files_cache = allowed_files
 
         # Stock price: add stock_price tool if Polygon API key is configured
-        if self._chat_provider.supports_responses_api and get_polygon_api_key():
+        if _supports_tools and get_polygon_api_key():
             if "tools" not in kwargs:
                 kwargs["tools"] = []
             kwargs["tools"].append(get_stock_price_tool_definition())
@@ -1525,6 +1570,30 @@ class SemanticMemory:
         # Inject fetched URL content into context
         if web_fetch_context:
             input_text = f"Fetched URL content:\n{web_fetch_context}\n\n{input_text}"
+
+        # Grounding instructions to prevent hallucination
+        if use_web_search and web_search_context:
+            full_instructions += (
+                "\n\nCRITICAL - WEB SEARCH GROUNDING:"
+                "\nWeb search results and/or fetched page content have been provided "
+                "in the user's message above. You MUST:"
+                "\n1. Base your answer primarily on the provided search results and page content"
+                "\n2. Cite specific facts, dates, and details from the search results"
+                "\n3. If the search results don't fully answer the question, say what you "
+                "found and what is missing"
+                "\n4. Do NOT add information that isn't in the search results or your memory"
+                "\n5. Do NOT ask the user to clarify or narrow their question when you have "
+                "search results - just summarize what the search found"
+            )
+        elif use_web_search and not web_search_context:
+            full_instructions += (
+                "\n\nIMPORTANT: You do not have access to real-time information. "
+                "No web search results were retrieved for this query. "
+                "If the user asks about current events, recent news, live data "
+                "(stock prices, weather, scores), or anything that requires "
+                "up-to-date information, clearly state that you don't have current "
+                "information available. Do NOT guess or fabricate current data."
+            )
 
         # For Responses API, we pass input_text as messages with one user message
         # The provider will handle Responses API vs Chat Completions based on previous_response_id
