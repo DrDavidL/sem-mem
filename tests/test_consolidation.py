@@ -288,11 +288,16 @@ class TestConsolidator:
             "contradictions": []
         }
         ''')
-        # Mock recall to return an existing pattern
-        mock_memory.recall.return_value = (
-            [{"id": 99, "text": "User prefers mornings", "metadata": {"kind": "pattern"}}],
-            []
-        )
+        # Mock the batch embedding + vector search used by _batch_check_patterns_exist
+        mock_embed_response = Mock()
+        mock_embed_response.embeddings = [np.array([0.1, 0.2, 0.3])]
+        mock_memory._embedding_provider.embed.return_value = mock_embed_response
+        mock_memory.embedding_model = "test-model"
+
+        # Mock vector_index.search to return an existing pattern
+        mock_memory.vector_index.search.return_value = [
+            (0.9, 99, {"text": "User prefers mornings", "metadata": {"kind": "pattern"}})
+        ]
 
         consolidator = Consolidator(mock_memory, config={"dry_run": False})
         stats = consolidator.run_once()

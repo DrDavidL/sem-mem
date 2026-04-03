@@ -4,6 +4,26 @@ Tiered semantic memory system for AI agents using HNSW-based vector indexing.
 
 ## Recent Improvements
 
+### Performance & Efficiency
+
+These optimizations reduce API costs, latency, and I/O overhead:
+
+- **Batch embeddings** - `bulk_learn_pdf()` and `save_thread_to_memory()` use a single `embed()` batch call instead of one embedding API call per chunk. A 50-chunk PDF makes 1 API call instead of 50.
+
+- **Query expansion caching** - `_expand_query()` results are cached in an LRU cache (128 entries). Repeated queries skip the LLM call entirely.
+
+- **Deferred index saves** - `HNSWIndex` tracks a `_dirty` flag. The new `flush()` method only writes to disk when changes exist, preventing redundant full-file rewrites during rapid ingestion (PDF upload, batch import, consolidation).
+
+- **Vectorized L1 cache search** - L1 similarity uses `query_matrix @ cache_matrix.T` (BLAS-accelerated matrix multiply) instead of per-item `np.dot()` loops. O(1) NumPy call replaces O(cache_size x num_queries) Python loop.
+
+- **Batch consolidation dedup** - `_batch_check_patterns_exist()` embeds all candidate patterns in one batch call and searches HNSW once per pattern, replacing N separate `recall()` calls (each with its own embedding + optional query expansion).
+
+- **Query expansion opt-in** - `recall(expand_query=...)` defaults to `False`. Only user-facing `chat_with_memory()` passes `expand_query=True`. Internal callers (consolidation, dedup, auto-memory) no longer pay the LLM overhead.
+
+- **Async client reuse** - `AsyncSemanticMemory.save_memory()` lazy-initializes a reusable sync OpenAI client instead of creating a new one per call.
+
+### Inspectability & Trust
+
 These changes make Sem-Mem more inspectable, trustworthy, and production-friendly: you can see how memory evolved, why certain facts were preferred, and what each background pass actually did.
 
 - **Structured progress logging** - Each consolidation run records what changed and why in a machine-readable log (`progress_log.jsonl`), making long-running memory evolution auditable and debuggable.

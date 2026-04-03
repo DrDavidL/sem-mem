@@ -312,13 +312,21 @@ class Consolidator:
 
         # Process patterns (hard cap enforced here)
         patterns_to_process = result["patterns"][:self.max_patterns]
-        for p in patterns_to_process:
-            pattern_text = p.get("text", "").strip()
-            if not pattern_text:
-                continue
 
-            # Check for existing similar pattern (deduplication)
-            if self._pattern_exists(pattern_text):
+        # Batch check for existing similar patterns (avoids N separate recall() calls)
+        candidate_patterns = [
+            (i, p) for i, p in enumerate(patterns_to_process)
+            if p.get("text", "").strip()
+        ]
+        existing_pattern_indices = self._batch_check_patterns_exist(
+            [p.get("text", "").strip() for _, p in candidate_patterns]
+        ) if candidate_patterns else set()
+
+        for idx, (orig_idx, p) in enumerate(candidate_patterns):
+            pattern_text = p.get("text", "").strip()
+
+            # Skip if a similar pattern already exists
+            if idx in existing_pattern_indices:
                 logger.info(f"Consolidator: Skipping duplicate pattern: {pattern_text[:50]}...")
                 continue
 
@@ -379,32 +387,56 @@ class Consolidator:
             "contradiction_ids": contradiction_id_pairs,
         }
 
-    def _pattern_exists(self, pattern_text: str) -> bool:
-        """Check if a semantically similar pattern already exists."""
+    def _batch_check_patterns_exist(self, pattern_texts: List[str]) -> set:
+        """
+        Batch check which patterns already have semantically similar entries.
+
+        Uses a single batch embedding + HNSW search instead of N separate recall() calls.
+
+        Args:
+            pattern_texts: List of pattern texts to check
+
+        Returns:
+            Set of indices (into pattern_texts) that already exist as patterns
+        """
+        if not pattern_texts:
+            return set()
+
+        existing_indices = set()
         try:
-            results, _ = self.memory.recall(
-                query=pattern_text,
-                limit=3,
-                threshold=0.85,
-                expand_query=False,
-                include_metadata=True,
+            import numpy as np
+            # Batch embed all pattern texts at once
+            embed_response = self.memory._embedding_provider.embed(
+                pattern_texts, self.memory.embedding_model
             )
+            vectors = embed_response.embeddings
 
-            # Check if any result is a pattern
-            for r in results:
-                if r.get("metadata", {}).get("kind") == "pattern":
-                    # Reinforce existing pattern instead of creating duplicate
-                    if not self.dry_run:
-                        self.memory.record_outcome(
-                            r["id"], "success",
-                            metadata={"source": "consolidator_dedup"}
-                        )
-                    return True
+            # Search HNSW for each pattern vector
+            for idx, vector in enumerate(vectors):
+                results = self.memory.vector_index.search(
+                    query_vectors=[vector],
+                    k=3,
+                    threshold=0.85,
+                )
+                for _score, _mem_id, entry in results:
+                    if entry.get("metadata", {}).get("kind") == "pattern":
+                        # Reinforce existing pattern
+                        if not self.dry_run:
+                            self.memory.record_outcome(
+                                _mem_id, "success",
+                                metadata={"source": "consolidator_dedup"}
+                            )
+                        existing_indices.add(idx)
+                        break
 
-            return False
         except Exception as e:
-            logger.warning(f"Error checking for existing pattern: {e}")
-            return False
+            logger.warning(f"Error batch-checking patterns: {e}")
+
+        return existing_indices
+
+    def _pattern_exists(self, pattern_text: str) -> bool:
+        """Check if a semantically similar pattern already exists (single pattern)."""
+        return bool(self._batch_check_patterns_exist([pattern_text]))
 
     def _demote_memory(self, memory_id: int):
         """Demote a memory by recording a synthetic failure outcome."""

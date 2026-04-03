@@ -1,6 +1,7 @@
 import os
 import threading
 from datetime import datetime
+from functools import lru_cache
 from math import exp, log
 import numpy as np
 from collections import OrderedDict
@@ -451,6 +452,10 @@ class SemanticMemory:
         # Auto-memory evaluator (lazy init to avoid import if disabled)
         self._auto_memory = None
 
+        # LRU cache for query expansion results (avoids redundant LLM calls)
+        self._query_expansion_cache: OrderedDict[str, List[str]] = OrderedDict()
+        self._query_expansion_cache_maxsize = 128
+
         # Thread storage and backup manager
         self._thread_storage = ThreadStorage(storage_dir=storage_dir)
         self._backup = MemoryBackup(
@@ -732,8 +737,17 @@ class SemanticMemory:
         Use a fast/cheap model to generate alternative search queries.
         This improves recall by searching with multiple phrasings.
 
+        Results are cached (LRU, maxsize=128) to avoid redundant LLM calls
+        for repeated queries.
+
         Returns list of queries including the original.
         """
+        # Check cache first
+        if query in self._query_expansion_cache:
+            # Move to end (most recently used)
+            self._query_expansion_cache.move_to_end(query)
+            return self._query_expansion_cache[query]
+
         try:
             response = self._chat_provider.chat(
                 messages=[{"role": "user", "content": query}],
@@ -754,10 +768,17 @@ class SemanticMemory:
             # Clean and filter empty lines
             alternatives = [q.strip() for q in alternatives if q.strip()]
             # Always include original query first
-            return [query] + alternatives[:3]  # Limit to 3 alternatives
+            result = [query] + alternatives[:3]  # Limit to 3 alternatives
         except Exception:
             # On any error, just use original query
-            return [query]
+            result = [query]
+
+        # Store in cache, evict oldest if full
+        self._query_expansion_cache[query] = result
+        if len(self._query_expansion_cache) > self._query_expansion_cache_maxsize:
+            self._query_expansion_cache.popitem(last=False)
+
+        return result
 
     def load_instructions(self) -> str:
         """Load user instructions from file.
@@ -820,7 +841,7 @@ class SemanticMemory:
         entry_id, is_new = self.vector_index.add(text, vector, metadata)
 
         if is_new:
-            self.vector_index.save()
+            self.vector_index.flush()
             # Also add to lexical index for hybrid search
             self.lexical_index.add(str(entry_id), text)
             self._save_lexical_index()
@@ -862,7 +883,7 @@ class SemanticMemory:
         memory_id, is_new = self.vector_index.add(text, vector, combined_metadata)
 
         if is_new:
-            self.vector_index.save()
+            self.vector_index.flush()
             # Also add to lexical index for hybrid search
             self.lexical_index.add(str(memory_id), text)
             self._save_lexical_index()
@@ -878,16 +899,18 @@ class SemanticMemory:
             metadata = item.get('metadata', {})
 
             # Add to HNSW if not already there
-            _, is_new = self.vector_index.add(text, vector, metadata)
-            if is_new:
-                self.vector_index.save()
+            self.vector_index.add(text, vector, metadata)
+
+        # Single flush at end instead of per-item saves
+        if items:
+            self.vector_index.flush()
 
     def recall(
         self,
         query: str,
         limit: int = 3,
         threshold: float = 0.40,
-        expand_query: bool = True,
+        expand_query: bool = False,
         use_outcomes: bool = True,
         include_metadata: bool = False,
     ):
@@ -898,7 +921,9 @@ class SemanticMemory:
             query: The search query
             limit: Maximum number of results to return
             threshold: Minimum similarity score (0-1)
-            expand_query: If True, use LLM to generate alternative query phrasings
+            expand_query: If True, use LLM to generate alternative query phrasings.
+                         Default False to avoid per-query LLM overhead. Enable for
+                         user-facing queries where recall quality matters most.
             use_outcomes: If True, adjust scores based on utility_score (default True)
             include_metadata: If True, return rich dicts with id, scores, etc.
                              If False (default), return list of text strings.
@@ -935,15 +960,18 @@ class SemanticMemory:
         all_cache_items = list(self.local_cache)
 
         l1_hits = []
-        seen_texts = set()
-        for query_vec in query_vecs:
-            for item in all_cache_items:
-                if item['text'] in seen_texts:
-                    continue
-                score = np.dot(query_vec, np.array(item['vector']))
+        if all_cache_items:
+            # Vectorized similarity: matrix multiply instead of per-item dot products
+            cache_matrix = np.array([item['vector'] for item in all_cache_items])
+            query_matrix = np.array(query_vecs)
+            # scores shape: (num_queries, num_cache_items)
+            scores = query_matrix @ cache_matrix.T
+            # Best score per cache item across all query variants
+            best_scores = scores.max(axis=0)
+
+            for idx, (score, item) in enumerate(zip(best_scores, all_cache_items)):
                 if score > threshold:
-                    seen_texts.add(item['text'])
-                    l1_hits.append((score, item))
+                    l1_hits.append((float(score), item))
 
         if l1_hits:
             l1_hits.sort(key=lambda x: x[0], reverse=True)
@@ -1129,7 +1157,7 @@ class SemanticMemory:
         return regular_memories + corrections
 
     def bulk_learn_pdf(self, pdf_file, chunk_size=500):
-        """Reads PDF, chunks it, and saves to L2."""
+        """Reads PDF, chunks it, and saves to L2 using batch embedding."""
         reader = PdfReader(pdf_file)
         text = ""
         for page in reader.pages:
@@ -1143,10 +1171,29 @@ class SemanticMemory:
             if len(chunk.strip()) > 20:
                 chunks.append(chunk)
 
+        if not chunks:
+            return 0
+
+        # Filter out chunks that already exist in the index
+        new_chunks = [c for c in chunks if not self.vector_index.contains(c)]
+        if not new_chunks:
+            return 0
+
+        # Batch embed all chunks at once (single API call instead of N)
+        embed_response = self._embedding_provider.embed(new_chunks, self.embedding_model)
+        vectors = embed_response.embeddings
+
         count = 0
-        for c in chunks:
-            self.remember(c, metadata={"source": "pdf_upload"})
-            count += 1
+        for chunk_text, vector in zip(new_chunks, vectors):
+            entry_id, is_new = self.vector_index.add(chunk_text, vector, {"source": "pdf_upload"})
+            if is_new:
+                self.lexical_index.add(str(entry_id), chunk_text)
+                count += 1
+
+        if count:
+            self.vector_index.save()
+            self._save_lexical_index()
+
         return count
 
     def import_memories(self, entries: List[Dict]) -> int:
@@ -1216,11 +1263,25 @@ class SemanticMemory:
             if current_chunk:
                 chunks.append(current_chunk.strip())
 
-        # Save each chunk to L2
+        # Filter to new chunks and batch embed
+        new_chunks = [c for c in chunks if not self.vector_index.contains(c)]
+        if not new_chunks:
+            return 0
+
+        embed_response = self._embedding_provider.embed(new_chunks, self.embedding_model)
+        vectors = embed_response.embeddings
+
         count = 0
-        for chunk in chunks:
-            self.remember(chunk, metadata={"source": "thread", "thread_name": thread_name})
-            count += 1
+        metadata = {"source": "thread", "thread_name": thread_name}
+        for chunk_text, vector in zip(new_chunks, vectors):
+            entry_id, is_new = self.vector_index.add(chunk_text, vector, metadata)
+            if is_new:
+                self.lexical_index.add(str(entry_id), chunk_text)
+                count += 1
+
+        if count:
+            self.vector_index.flush()
+            self._save_lexical_index()
 
         return count
 
@@ -1312,7 +1373,7 @@ class SemanticMemory:
             "is_pattern": is_pattern,
         }
         self.vector_index.update_entry(memory_id, **updates)
-        self.vector_index.save()  # Persist changes
+        self.vector_index.flush()  # Persist changes
 
         return {**entry, **updates}
 
@@ -1348,7 +1409,7 @@ class SemanticMemory:
         Returns:
             Tuple of (response_text, response_id, memories, logs)
         """
-        memories, logs = self.recall(user_query)
+        memories, logs = self.recall(user_query, expand_query=True)
 
         # Build instructions: memory context (with current timestamp) + user instructions
         # Use provided instructions, or fall back to global instructions.txt

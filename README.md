@@ -155,21 +155,31 @@ chat.remember("MEN1 = pituitary, parathyroid, pancreas (3 Ps)")
 * **Hybrid Search:** Combines vector search with lexical search for exact identifier matching (file names, table names, etc.).
 * **Time-Decay Scoring:** Prefers recent memories while preserving old high-signal ones with configurable half-life and floor.
 * **Thread Analysis:** Heuristic-based detection of completed Q&A threads and memory-worthiness scoring.
-* **Query Expansion:** LLM-powered alternative query generation for better recall.
+* **Query Expansion:** LLM-powered alternative query generation for better recall (opt-in, with LRU caching).
 * **Auto-Memory (Salience Detection):** Automatically saves important exchanges (personal facts, decisions, corrections) without explicit user action.
 * **Outcome Learning:** Tracks which memories actually help users and adjusts retrieval ranking accordingly.
 * **Web Search:** Optional web search via OpenAI's Responses API (off by default).
 * **Memory-Aware Context:** The model understands it has semantic memory and can help users manage it.
 * **Thread-Safe:** Concurrent access support with RLock synchronization.
 * **Model Selection:** Support for reasoning models (gpt-5.1, o1, o3) with configurable reasoning effort.
-* **PDF Ingestion:** "Read" medical education materials or papers and auto-chunk them into long-term memory.
+* **PDF Ingestion:** "Read" medical education materials or papers and auto-chunk them into long-term memory (batch-embedded for speed).
 * **Memory Atlas:** A 2D visualization (PCA) of your knowledge graph to verify semantic clustering.
 * **FastAPI Server:** RESTful API for programmatic access and microservice deployment.
 * **Docker Support:** Containerized deployment with docker-compose.
 
 ### Recent Improvements
 
-These changes make Sem-Mem more inspectable, trustworthy, and production-friendly:
+**Performance & Efficiency (latest)**
+
+* **Batch embeddings** - PDF ingestion and thread saves now use a single batch embedding API call instead of one-per-chunk. A 50-chunk PDF makes 1 API call instead of 50.
+* **Query expansion caching** - LRU cache (128 entries) on `_expand_query()` eliminates redundant LLM calls for repeated queries.
+* **Deferred index saves** - Dirty-flag mechanism on `HNSWIndex` prevents redundant full-file rewrites during rapid ingestion. New `flush()` method saves only when changes exist.
+* **Vectorized L1 cache search** - L1 similarity search uses a single `query_matrix @ cache_matrix.T` matrix multiply (BLAS-accelerated) instead of per-item `np.dot()` loops.
+* **Batch consolidation dedup** - Pattern existence checks in the consolidator use a single batch embedding + HNSW search instead of N separate `recall()` calls.
+* **Query expansion opt-in** - `recall(expand_query=...)` now defaults to `False`. Only user-facing `chat_with_memory()` enables it, eliminating unnecessary LLM overhead for internal callers.
+* **Async client reuse** - `AsyncSemanticMemory.save_memory()` lazy-initializes a reusable sync client instead of creating a new one per call.
+
+**Inspectability & Trust**
 
 * **Structured progress logging** - Each consolidation run records what changed and why in `progress_log.jsonl`, making memory evolution auditable. Access via `GET /progress`.
 * **Project manifests & progress summaries** - `save_project_manifest()` and `append_thread_progress()` store per-project state and session notes for easy re-entry into complex work.

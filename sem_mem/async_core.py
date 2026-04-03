@@ -158,6 +158,9 @@ class AsyncSemanticMemory:
         self._resolved_api_key = resolved_api_key
 
         self.client = AsyncOpenAI(api_key=resolved_api_key)
+        # Reusable sync client for offline operations (consolidation)
+        self._sync_client = None
+        self._sync_api_key = resolved_api_key
         self.storage_dir = storage_dir
         self.instructions_file = os.path.join(storage_dir, "instructions.txt")
         self.embedding_model = embedding_model
@@ -511,11 +514,12 @@ class AsyncSemanticMemory:
         combined_metadata = dict(metadata or {})
         combined_metadata["kind"] = kind
 
-        # Use sync embedding via a sync OpenAI client
-        # This is acceptable for consolidation which runs offline
-        from openai import OpenAI
-        sync_client = OpenAI(api_key=self.client.api_key)
-        response = sync_client.embeddings.create(
+        # Lazy-init reusable sync client (avoids creating one per call)
+        if self._sync_client is None:
+            from openai import OpenAI
+            self._sync_client = OpenAI(api_key=self._sync_api_key)
+
+        response = self._sync_client.embeddings.create(
             model=self.embedding_model,
             input=text,
         )
@@ -524,7 +528,7 @@ class AsyncSemanticMemory:
         memory_id, is_new = self.vector_index.add(text, vector, combined_metadata)
 
         if is_new:
-            self.vector_index.save()
+            self.vector_index.flush()
 
         return memory_id, is_new
 
@@ -537,16 +541,18 @@ class AsyncSemanticMemory:
             metadata = item.get('metadata', {})
 
             # Add to HNSW if not already there
-            _, is_new = self.vector_index.add(text, vector, metadata)
-            if is_new:
-                self.vector_index.save()
+            self.vector_index.add(text, vector, metadata)
+
+        # Single flush at end instead of per-item saves
+        if items:
+            self.vector_index.flush()
 
     async def recall(
         self,
         query: str,
         limit: int = 3,
         threshold: float = 0.40,
-        expand_query: bool = True,
+        expand_query: bool = False,
         use_outcomes: bool = True,
         include_metadata: bool = False,
     ) -> Tuple[List, List[str]]:
@@ -747,7 +753,7 @@ class AsyncSemanticMemory:
         Returns:
             Tuple of (response_text, response_id, memories, logs)
         """
-        memories, logs = await self.recall(user_query)
+        memories, logs = await self.recall(user_query, expand_query=True)
 
         # Build instructions: memory context (with current timestamp) + user instructions
         # Use provided instructions, or fall back to global instructions.txt

@@ -69,6 +69,9 @@ class HNSWIndex:
         self._text_to_id: Dict[str, int] = {}
         self._next_id: int = 0
 
+        # Dirty flag for deferred saves
+        self._dirty: bool = False
+
         # Initialize or load index
         self._index: Optional[hnswlib.Index] = None
         self._load_or_create()
@@ -174,6 +177,13 @@ class HNSWIndex:
             # Save HNSW index
             self._index.save_index(self.index_path)
 
+            self._dirty = False
+
+    def flush(self):
+        """Save to disk only if there are unsaved changes."""
+        if self._dirty:
+            self.save()
+
     def add(self, text: str, vector: np.ndarray, metadata: Optional[Dict] = None) -> Tuple[int, bool]:
         """
         Add a memory to the index.
@@ -215,6 +225,7 @@ class HNSWIndex:
             # Add to HNSW index
             self._index.add_items(vector.reshape(1, -1), np.array([entry_id]))
 
+            self._dirty = True
             return entry_id, True
 
     def search(
@@ -300,6 +311,7 @@ class HNSWIndex:
             if memory_id not in self._id_to_entry:
                 return False
             self._id_to_entry[memory_id].update(fields)
+            self._dirty = True
             return True
 
     def delete(self, text: str) -> bool:
@@ -316,6 +328,7 @@ class HNSWIndex:
             del self._text_to_id[text]
             del self._id_to_entry[entry_id]
             # Note: Can't remove from hnswlib, but search won't return it
+            self._dirty = True
             return True
 
     def get_recent_memories(self, limit: int = 50) -> List[Dict]:
